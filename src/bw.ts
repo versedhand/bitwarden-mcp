@@ -94,42 +94,62 @@ async function ensureSession(): Promise<string> {
   }
 
   // Need to (re)authenticate
-  const clientId = getEnvOrDie('BW_CLIENTID');
-  const clientSecret = getEnvOrDie('BW_CLIENTSECRET');
-  const masterPassword = getEnvOrDie('BW_MASTER_PASSWORD');
+  // Support two modes: API key auth (BW_CLIENTID + BW_CLIENTSECRET + BW_MASTER_PASSWORD)
+  // or session-only auth (BW_SESSION pre-set externally, e.g. by `bw unlock`)
+  const presetSession = process.env.BW_SESSION;
+  const clientId = process.env.BW_CLIENTID;
+  const clientSecret = process.env.BW_CLIENTSECRET;
+  const masterPassword = process.env.BW_MASTER_PASSWORD;
 
-  // Check login status
-  const loginCheck = await execBw(['login', '--apikey', '--check']);
-  if (loginCheck.code !== 0) {
-    // Not logged in — log in
-    const env = { ...process.env, BW_CLIENTID: clientId, BW_CLIENTSECRET: clientSecret };
-    const loginResult = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
-      const child = spawn('bw', ['login', '--apikey'], {
-        env,
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
+  if (clientId && clientSecret && masterPassword) {
+    // Full API key auth path
+    const loginCheck = await execBw(['login', '--apikey', '--check']);
+    if (loginCheck.code !== 0) {
+      const env = { ...process.env, BW_CLIENTID: clientId, BW_CLIENTSECRET: clientSecret };
+      const loginResult = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
+        const child = spawn('bw', ['login', '--apikey'], {
+          env,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        child.stdin.end();
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
+        child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+        const t = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Login timed out')); }, COMMAND_TIMEOUT_MS);
+        child.on('error', (e) => { clearTimeout(t); reject(e); });
+        child.on('close', (c) => { clearTimeout(t); resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code: c ?? 1 }); });
       });
-      child.stdin.end();
-      let stdout = '', stderr = '';
-      child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
-      child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
-      const t = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Login timed out')); }, COMMAND_TIMEOUT_MS);
-      child.on('error', (e) => { clearTimeout(t); reject(e); });
-      child.on('close', (c) => { clearTimeout(t); resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code: c ?? 1 }); });
-    });
 
-    if (loginResult.code !== 0 && !loginResult.stderr.includes('already logged in')) {
-      throw new Error(`BW login failed: ${loginResult.stderr}`);
+      if (loginResult.code !== 0 && !loginResult.stderr.includes('already logged in')) {
+        throw new Error(`BW login failed: ${loginResult.stderr}`);
+      }
     }
+
+    // Unlock
+    const unlockResult = await execBw(['unlock', masterPassword, '--raw']);
+    if (unlockResult.code !== 0) {
+      throw new Error(`BW unlock failed: ${unlockResult.stderr}`);
+    }
+
+    cachedSession = unlockResult.stdout;
+  } else if (presetSession) {
+    // Session-only mode: verify the pre-set session works
+    const verifyResult = await execBw(['status'], presetSession);
+    if (verifyResult.code === 0) {
+      const status = JSON.parse(verifyResult.stdout);
+      if (status.status === 'unlocked') {
+        cachedSession = presetSession;
+      } else {
+        throw new Error(`BW_SESSION provided but vault is ${status.status}. Run 'bw unlock' and update BW_SESSION.`);
+      }
+    } else {
+      throw new Error('BW_SESSION provided but invalid. Run \'bw unlock\' and update BW_SESSION.');
+    }
+  } else {
+    throw new Error('Bitwarden auth not configured. Set either BW_CLIENTID+BW_CLIENTSECRET+BW_MASTER_PASSWORD, or BW_SESSION.');
   }
 
-  // Unlock
-  const unlockResult = await execBw(['unlock', masterPassword, '--raw']);
-  if (unlockResult.code !== 0) {
-    throw new Error(`BW unlock failed: ${unlockResult.stderr}`);
-  }
-
-  cachedSession = unlockResult.stdout;
   lastSessionCheck = now;
 
   // Sync in background (don't wait)
